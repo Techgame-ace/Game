@@ -1,0 +1,314 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Mini Driving — GitHub Pages Demo</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no" />
+  <style>
+    html,body { height:100%; margin:0; overflow:hidden; font-family:Inter, Roboto, Arial; background:#7ec0ee; }
+    #hud { position: absolute; left: 16px; top: 12px; color: #fff; z-index: 50; text-shadow:0 1px 4px rgba(0,0,0,0.6); }
+    #hud .speed { font-size:20px; font-weight:700; }
+    #overlay { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; z-index:60; }
+    #play { padding: 14px 22px; background:#0b84ff; color:white; border-radius:10px; border:none; font-size:18px; box-shadow:0 6px 20px rgba(0,0,0,0.35); }
+    canvas { display:block; }
+    /* Controls */
+    .controls { position: absolute; z-index: 55; bottom: 18px; left: 0; right: 0; display:flex; justify-content:space-between; padding: 0 12px; pointer-events: none; }
+    .leftControls, .rightControls { pointer-events: auto; display:flex; gap:10px; align-items:center; }
+    .btn { width:72px; height:72px; border-radius:10px; background: rgba(255,255,255,0.95); display:flex; align-items:center; justify-content:center; font-weight:700; box-shadow:0 6px 14px rgba(0,0,0,0.25); user-select:none; -webkit-user-select:none; }
+    .btn.small { width:56px; height:56px; border-radius:8px; font-size:16px; }
+    .steerPad { width:140px; height:72px; background: rgba(0,0,0,0.18); border-radius:12px; display:flex; align-items:center; justify-content:space-around; padding:8px; }
+    #msg { position:absolute; top:50%; left:50%; transform:translate(-50%,-50%); color:#fff; font-size:18px; z-index:60; text-align:center; text-shadow:0 1px 4px rgba(0,0,0,0.6); }
+  </style>
+</head>
+<body>
+  <div id="hud"><div class="speed">Speed: <span id="speed">0</span> km/h</div></div>
+  <div id="overlay"><button id="play">Play (Mobile Ready)</button></div>
+  <div id="msg" style="display:none"></div>
+
+  <div class="controls">
+    <div class="leftControls">
+      <div id="left" class="btn small">◀</div>
+      <div id="right" class="btn small">▶</div>
+      <div id="handBrake" class="btn small">HB</div>
+    </div>
+    <div class="rightControls">
+      <div id="brake" class="btn">B</div>
+      <div id="throttle" class="btn">A</div>
+    </div>
+  </div>
+
+  <script type="module">
+    import * as THREE from 'https://unpkg.com/three@0.152.2/build/three.module.js';
+
+    // ---------- Scene setup ----------
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x87ceeb); // sky
+
+    const camera = new THREE.PerspectiveCamera(75, innerWidth/innerHeight, 0.1, 1000);
+    camera.position.set(0, 3.2, -8);
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(innerWidth, innerHeight);
+    renderer.shadowMap.enabled = true;
+    document.body.appendChild(renderer.domElement);
+
+    // lights
+    const hemi = new THREE.HemisphereLight(0xffffff, 0x444444, 0.9);
+    hemi.position.set(0, 50, 0);
+    scene.add(hemi);
+    const dir = new THREE.DirectionalLight(0xffffff, 0.8);
+    dir.position.set(-10,20,10);
+    dir.castShadow = true;
+    dir.shadow.camera.top = 30;
+    dir.shadow.camera.bottom = -30;
+    dir.shadow.camera.left = -30;
+    dir.shadow.camera.right = 30;
+    scene.add(dir);
+
+    // ground
+    const groundMat = new THREE.MeshStandardMaterial({ color: 0x2e8b57 });
+    const ground = new THREE.Mesh(new THREE.PlaneGeometry(400, 400, 10, 10), groundMat);
+    ground.rotation.x = -Math.PI/2;
+    ground.receiveShadow = true;
+    scene.add(ground);
+
+    // simple track markers (boxes)
+    const boxMat = new THREE.MeshStandardMaterial({ color: 0x2b2b2b });
+    for(let i=0;i<50;i++){
+      const b = new THREE.Mesh(new THREE.BoxGeometry(1.5,0.6,1.5), boxMat);
+      const a = i * 8;
+      const angle = (i%12 - 6) * 0.12;
+      b.position.set(Math.sin(angle) * (20 + i*0.5), 0.3, Math.cos(angle) * (20 + i*0.5));
+      b.castShadow = true;
+      scene.add(b);
+    }
+
+    // roadside decor (low poly trees)
+    const treeMat = new THREE.MeshStandardMaterial({ color:0x1b8a2f });
+    for(let i=0;i<30;i++){
+      const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.2,0.2,1.2,6), new THREE.MeshStandardMaterial({color:0x8b5a2b}));
+      const crown = new THREE.Mesh(new THREE.ConeGeometry(1.4, 2.2, 6), treeMat);
+      const angle = Math.random()*Math.PI*2;
+      const dist = 30 + Math.random()*80;
+      trunk.position.set(Math.cos(angle)*dist, 0.6, Math.sin(angle)*dist);
+      crown.position.set(Math.cos(angle)*dist, 2.0, Math.sin(angle)*dist);
+      scene.add(trunk); scene.add(crown);
+    }
+
+    // ---------- Player car (simple rigid body sim) ----------
+    const car = new THREE.Group();
+    const body = new THREE.Mesh(new THREE.BoxGeometry(2.0, 0.6, 4.0), new THREE.MeshStandardMaterial({ color: 0x0077ff }));
+    body.position.y = 0.6;
+    body.castShadow = true;
+    car.add(body);
+
+    // wheels (visual only)
+    const wheelGeo = new THREE.CylinderGeometry(0.4,0.4,0.4,12);
+    const wheelMat = new THREE.MeshStandardMaterial({color:0x111111});
+    function addWheel(x,z){
+      const w = new THREE.Mesh(wheelGeo, wheelMat);
+      w.rotation.z = Math.PI/2;
+      w.position.set(x, 0.35, z);
+      w.castShadow = true;
+      car.add(w); return w;
+    }
+    const wfl = addWheel(-0.9, -1.4), wfr = addWheel(0.9, -1.4), wrl = addWheel(-0.9, 1.4), wrr = addWheel(0.9, 1.4);
+
+    car.position.set(0, 0, 0);
+    car.castShadow = true;
+    scene.add(car);
+
+    // camera follow offset
+    const camOffset = new THREE.Vector3(0, 3.0, -8);
+
+    // ---------- Simple physics state ----------
+    let velocity = 0;        // forward speed (m/s)
+    let angle = 0;           // heading angle (radians) (car facing direction)
+    let angularVel = 0;      // yaw rate
+    let steer = 0;           // steering input [-1,1]
+    let throttle = 0;        // throttle input [0,1]
+    let brake = 0;           // brake input [0,1]
+    const mass = 1200;       // arbitrary mass
+    const maxDriveForce = 4000; // N
+    const dragCoef = 0.4;
+    const rollingResistance = 12;
+    const maxSteerAngle = Math.PI/6; // 30 degrees
+    const wheelBase = 2.8; // m, distance between front and rear axles
+
+    // Helpers convert between world & car coordinates
+    function headingToVector(h){
+      return new THREE.Vector3(Math.sin(h), 0, Math.cos(h));
+    }
+
+    // ---------- Obstacles (boxes) ----------
+    const obstacles = [];
+    const obsMat = new THREE.MeshStandardMaterial({ color: 0x8b0000 });
+    for(let i=0;i<12;i++){
+      const o = new THREE.Mesh(new THREE.BoxGeometry(2,2,2), obsMat);
+      const a = Math.random()*Math.PI*2;
+      const d = 10 + Math.random()*80;
+      o.position.set(Math.cos(a)*d + (Math.random()-0.5)*6, 1.0, Math.sin(a)*d + (Math.random()-0.5)*6);
+      o.castShadow = true;
+      scene.add(o);
+      obstacles.push(o);
+    }
+
+    // ---------- Input (keyboard + touch buttons) ----------
+    const keys = { ArrowLeft:0, ArrowRight:0, ArrowUp:0, ArrowDown:0, KeyA:0, KeyD:0, KeyW:0, KeyS:0 };
+    window.addEventListener('keydown', e => { if(e.code in keys) keys[e.code]=1; });
+    window.addEventListener('keyup', e => { if(e.code in keys) keys[e.code]=0; });
+
+    // UI elements
+    const playBtn = document.getElementById('play');
+    const overlay = document.getElementById('overlay');
+    const speedEl = document.getElementById('speed');
+    const msg = document.getElementById('msg');
+
+    const leftBtn = document.getElementById('left');
+    const rightBtn = document.getElementById('right');
+    const throttleBtn = document.getElementById('throttle');
+    const brakeBtn = document.getElementById('brake');
+    const handBrakeBtn = document.getElementById('handBrake');
+
+    // touch hold state
+    let leftHold=false, rightHold=false, accelHold=false, brakeHold=false, handHold=false;
+
+    function addTouchHold(el, setState){
+      el.addEventListener('touchstart', e => { e.preventDefault(); setState(true); }, {passive:false});
+      el.addEventListener('touchend', e => { e.preventDefault(); setState(false); }, {passive:false});
+      el.addEventListener('mousedown', e => { e.preventDefault(); setState(true); }, {passive:false});
+      el.addEventListener('mouseup', e => { e.preventDefault(); setState(false); }, {passive:false});
+      el.addEventListener('mouseleave', e => { e.preventDefault(); setState(false); }, {passive:false});
+    }
+
+    addTouchHold(leftBtn, v => leftHold = v);
+    addTouchHold(rightBtn, v => rightHold = v);
+    addTouchHold(throttleBtn, v => accelHold = v);
+    addTouchHold(brakeBtn, v => brakeHold = v);
+    addTouchHold(handBrakeBtn, v => handHold = v);
+
+    // Start the game on Play pressed
+    playBtn.addEventListener('click', () => {
+      overlay.style.display = 'none';
+      msg.style.display = 'none';
+      running = true;
+    });
+
+    // ---------- Game loop & physics integration ----------
+    let running = false;
+    const clock = new THREE.Clock();
+
+    function integrate(dt){
+      // input mix (keyboard + touch)
+      const steerInput = (keys.ArrowLeft || keys.KeyA) ? -1 : (keys.ArrowRight || keys.KeyD) ? 1 : 0;
+      steer = (leftHold ? -1 : rightHold ? 1 : steerInput);
+
+      throttle = (keys.ArrowUp || keys.KeyW || accelHold) ? 1.0 : 0;
+      brake = (keys.ArrowDown || keys.KeyS || brakeHold) ? 1.0 : 0;
+
+      // compute lateral slip/steer effect: simple bicycle model approximation
+      const steerAngle = maxSteerAngle * steer;
+      // longitudinal force from engine
+      let driveForce = throttle * maxDriveForce;
+      // braking force (negative)
+      const brakeForce = brake * 6000; // strong brakes
+      // handbrake reduces rear traction (if held)
+      const handBrake = handHold ? 0.25 : 1.0;
+
+      // air drag ~ v^2
+      const dragForce = dragCoef * velocity * Math.abs(velocity);
+      const rolling = rollingResistance * velocity;
+
+      // net force along forward direction
+      const netForce = driveForce - dragForce - rolling - Math.sign(velocity) * brakeForce;
+      // acceleration (m/s^2)
+      const accel = netForce / mass;
+
+      // integrate velocity
+      velocity += accel * dt;
+      // clamp velocity to some range
+      velocity = Math.max(-15, Math.min(40, velocity));
+
+      // yaw rate change due to steering and speed (simple)
+      // turning radius ~ wheelBase / tan(steerAngle)
+      const turningRadius = Math.abs(Math.tan(steerAngle)) < 0.0001 ? 1e6 : wheelBase / Math.tan(steerAngle || 1e-6);
+      const angularFromSteer = velocity / turningRadius;
+      // increase angular when reversing steering inverted
+      angularVel = angularFromSteer * (velocity >= 0 ? 1 : -1);
+
+      // slight drift effect if handbrake held: add sideways slide (just alters orientation slightly)
+      if(handHold && Math.abs(velocity) > 1){
+        // simulate a skid turning the car more
+        angle += angularVel * dt * 1.6;
+      } else {
+        angle += angularVel * dt;
+      }
+
+      // update car position
+      const forward = headingToVector(angle);
+      car.position.addScaledVector(forward, velocity * dt);
+
+      // keep car aligned to "y" and simple pitch/roll visuals
+      car.rotation.y = angle;
+      // update camera (smooth follow)
+      const desiredCamPos = new THREE.Vector3().copy(car.position)
+                              .add(new THREE.Vector3(-Math.sin(angle) * camOffset.z, camOffset.y, -Math.cos(angle) * camOffset.z));
+      camera.position.lerp(desiredCamPos, 0.12);
+      camera.lookAt(new THREE.Vector3().copy(car.position).add(new THREE.Vector3(0,1.2,0)));
+
+      // wheel rotation visual
+      const wheelSpin = velocity * 4;
+      wfl.rotation.x += wheelSpin * dt;
+      wfr.rotation.x += wheelSpin * dt;
+      wrl.rotation.x += wheelSpin * dt;
+      wrr.rotation.x += wheelSpin * dt;
+
+      // collision detection with obstacles (AABB simple)
+      for(const ob of obstacles){
+        const dx = ob.position.x - car.position.x;
+        const dz = ob.position.z - car.position.z;
+        const dist = Math.sqrt(dx*dx + dz*dz);
+        if(dist < 2.0){
+          // simple collision response: bounce back and reduce speed
+          velocity = -velocity * 0.25;
+          // push car away
+          car.position.addScaledVector(new THREE.Vector3(-dx, 0, -dz).normalize(), 2.0);
+          // show a short message
+          showMsg('Collision!');
+        }
+      }
+
+      // speedometer update (convert to km/h approximate)
+      const kph = Math.round(velocity * 3.6);
+      document.getElementById('speed').textContent = kph;
+    }
+
+    let lastMsgTime = 0;
+    function showMsg(t){
+      msg.style.display = 'block';
+      msg.textContent = t;
+      lastMsgTime = performance.now();
+    }
+
+    function animate(){
+      requestAnimationFrame(animate);
+      const dt = Math.min(0.05, clock.getDelta());
+      if(running) integrate(dt);
+      // auto-hide message after 1s
+      if(performance.now() - lastMsgTime > 1000) msg.style.display = 'none';
+      renderer.render(scene, camera);
+    }
+    animate();
+
+    // responsiveness
+    window.addEventListener('resize', ()=>{
+      camera.aspect = innerWidth / innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(innerWidth, innerHeight);
+    });
+
+    // show quick usage tip
+    showMsg('Tap Play. A = accelerate, B = brake. Use left/right arrows to steer.');
+  </script>
+</body>
+</html>ace
